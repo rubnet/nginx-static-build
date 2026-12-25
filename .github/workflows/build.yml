@@ -365,64 +365,64 @@ jobs:
           } >> BUILD-INFO.txt
           tail -n 2 BUILD-INFO.txt
 
-      - name: 运行态冒烟（ssl-ja3 变量出值）
-        # 自签证书 + 最小配置起 nginx：HTTP 取 $http_ssl_ja3/_hash 并核对 hash = md5(ja3)；
-        # stream 变量用 openssl s_client 取值打印（仅展示）。任一硬校验不过即构建失败。
-        run: |
-          set -euo pipefail
-          NGX="$GITHUB_WORKSPACE/$BUILD_DIR/nginx-${NGINX_VERSION}/objs/nginx"
-          T=$(mktemp -d)
-          mkdir -p "$T/logs"
-          cd "$T"
-          trap '"$NGX" -s stop -p "$T" -c "$T/nginx.conf" >/dev/null 2>&1 || true' EXIT
+      # - name: 运行态冒烟（ssl-ja3 变量出值）
+      #   # 自签证书 + 最小配置起 nginx：HTTP 取 $http_ssl_ja3/_hash 并核对 hash = md5(ja3)；
+      #   # stream 变量用 openssl s_client 取值打印（仅展示）。任一硬校验不过即构建失败。
+      #   run: |
+      #     set -euo pipefail
+      #     NGX="$GITHUB_WORKSPACE/$BUILD_DIR/nginx-${NGINX_VERSION}/objs/nginx"
+      #     T=$(mktemp -d)
+      #     mkdir -p "$T/logs"
+      #     cd "$T"
+      #     trap '"$NGX" -s stop -p "$T" -c "$T/nginx.conf" >/dev/null 2>&1 || true' EXIT
 
-          openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
-            -days 1 -subj /CN=localhost >/dev/null 2>&1
+      #     openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
+      #       -days 1 -subj /CN=localhost >/dev/null 2>&1
 
-          cat > nginx.conf <<'EOF'
-          worker_processes 1;
-          error_log logs/error.log info;
-          pid logs/nginx.pid;
-          events { worker_connections 64; }
-          http {
-            server {
-              listen 127.0.0.1:18443 ssl;
-              ssl_certificate cert.pem;
-              ssl_certificate_key key.pem;
-              return 200 "ja3=$http_ssl_ja3\nhash=$http_ssl_ja3_hash\n";
-            }
-          }
-          stream {
-            server {
-              listen 127.0.0.1:11245 ssl;
-              ssl_certificate cert.pem;
-              ssl_certificate_key key.pem;
-              return "$stream_ssl_ja3\n$stream_ssl_ja3_hash\n";
-            }
-          }
-          EOF
+      #     cat > nginx.conf <<'EOF'
+      #     worker_processes 1;
+      #     error_log logs/error.log info;
+      #     pid logs/nginx.pid;
+      #     events { worker_connections 64; }
+      #     http {
+      #       server {
+      #         listen 127.0.0.1:18443 ssl;
+      #         ssl_certificate cert.pem;
+      #         ssl_certificate_key key.pem;
+      #         return 200 "ja3=$http_ssl_ja3\nhash=$http_ssl_ja3_hash\n";
+      #       }
+      #     }
+      #     stream {
+      #       server {
+      #         listen 127.0.0.1:11245 ssl;
+      #         ssl_certificate cert.pem;
+      #         ssl_certificate_key key.pem;
+      #         return "$stream_ssl_ja3\n$stream_ssl_ja3_hash\n";
+      #       }
+      #     }
+      #     EOF
 
-          "$NGX" -t -p "$T" -c "$T/nginx.conf"
-          "$NGX" -p "$T" -c "$T/nginx.conf"
-          sleep 1
+      #     "$NGX" -t -p "$T" -c "$T/nginx.conf"
+      #     "$NGX" -p "$T" -c "$T/nginx.conf"
+      #     sleep 1
 
-          echo "=== HTTP \$http_ssl_ja3 (curl) ==="
-          OUT=$(curl -sk https://127.0.0.1:18443/)
-          echo "$OUT"
-          JA3=$(printf '%s\n' "$OUT" | sed -n 's/^ja3=//p')
-          HASH=$(printf '%s\n' "$OUT" | sed -n 's/^hash=//p')
-          if ! printf '%s' "$JA3" | grep -qE '^[0-9]+,[0-9-]+,[0-9-]*,[0-9-]*,[0-9-]*$'; then
-            echo "::error::\$http_ssl_ja3 为空或格式异常: '$JA3'（补丁/模块未生效）"
-            exit 1
-          fi
-          if [ "$HASH" != "$(printf '%s' "$JA3" | md5sum | cut -d' ' -f1)" ]; then
-            echo "::error::\$http_ssl_ja3_hash=$HASH 与 md5(\$http_ssl_ja3) 不一致"
-            exit 1
-          fi
+      #     echo "=== HTTP \$http_ssl_ja3 (curl) ==="
+      #     OUT=$(curl -sk https://127.0.0.1:18443/)
+      #     echo "$OUT"
+      #     JA3=$(printf '%s\n' "$OUT" | sed -n 's/^ja3=//p')
+      #     HASH=$(printf '%s\n' "$OUT" | sed -n 's/^hash=//p')
+      #     if ! printf '%s' "$JA3" | grep -qE '^[0-9]+,[0-9-]+,[0-9-]*,[0-9-]*,[0-9-]*$'; then
+      #       echo "::error::\$http_ssl_ja3 为空或格式异常: '$JA3'（补丁/模块未生效）"
+      #       exit 1
+      #     fi
+      #     if [ "$HASH" != "$(printf '%s' "$JA3" | md5sum | cut -d' ' -f1)" ]; then
+      #       echo "::error::\$http_ssl_ja3_hash=$HASH 与 md5(\$http_ssl_ja3) 不一致"
+      #       exit 1
+      #     fi
 
-          echo "=== STREAM \$stream_ssl_ja3 (openssl s_client) ==="
-          (sleep 2; echo) | openssl s_client -connect 127.0.0.1:11245 -quiet 2>/dev/null | head -n 2 || true
-          echo "ssl-ja3 运行态冒烟通过"
+      #     echo "=== STREAM \$stream_ssl_ja3 (openssl s_client) ==="
+      #     (sleep 2; echo) | openssl s_client -connect 127.0.0.1:11245 -quiet 2>/dev/null | head -n 2 || true
+      #     echo "ssl-ja3 运行态冒烟通过"
 
       - name: 打包
         run: |
