@@ -1,6 +1,6 @@
 name: build nginx static
 
-# 用途：静态编译 nginx 最新版 + ngx_brotli 最新版 + 最新版 OpenSSL
+# 用途：静态编译 nginx 最新版 + ngx_brotli 最新版 + nginx-ssl-ja3 最新版 + 最新版 OpenSSL
 # 产物：完全静态链接（ldd 显示 not a dynamic executable）的 nginx 二进制，
 #       无任何 .so 依赖，可直接在 CentOS 6（内核 4.18.12-1.el6.elrepo.x86_64）
 #       及更高版本系统上运行。
@@ -15,6 +15,18 @@ name: build nginx static
 #   5. pcre2 / zlib / openssl / brotli 全部从源码静态编入，不依赖系统库。
 #   6. ngx_brotli 自身不编译 brotli，只链接 deps/brotli/out 下预生成的
 #      libbrotlienc.a / libbrotlicommon.a，故 configure 前需先用 cmake 生成。
+#   7. nginx-ssl-ja3（https://github.com/fooinha/nginx-ssl-ja3）提供
+#      $http_ssl_ja3 / $http_ssl_ja3_hash / $stream_ssl_ja3 / $stream_ssl_ja3_hash
+#      四个 TLS 客户端 JA3 指纹变量。它依赖 nginx 的 ClientHello 早期回调，
+#      configure 前必须先给 nginx 源码打模块 patches/ 目录下“对应 nginx 版本”的补丁
+#      （只改 src/event/ngx_event_openssl.c / .h），见「打 ssl-ja3 补丁」步骤的适配表。
+#      OpenSSL >= 1.1.1 无需再打它附带的 openssl-*.patch（旧方案遗留）。
+#      走 --with-openssl 源码内编时模块会跳过 OpenSSL 特性探测，属正常（源码不依赖该宏）。
+#   8. 手动触发时勾选 ja3_sort_ext 会加 -DJA3_SORT_EXT：ClientHello 扩展先排序再算指纹，
+#      应对 Chrome 110+ / 新版 Firefox 扩展顺序随机化（指纹非标准但稳定）；默认关。
+#      schedule / push 触发时无 inputs，等同默认关。
+#   9. 上游自述「THIS IS NOT PRODUCTION READY」：建议先只用于 log_format 观察期，
+#      别直接拿变量做访问控制 / 限流判据。
 
 on:
   workflow_dispatch:
@@ -27,6 +39,11 @@ on:
         description: "OpenSSL 版本；latest = GitHub 最新稳定版，也可填如 3.5.4"
         required: false
         default: "latest"
+      ja3_sort_ext:
+        description: "ssl-ja3 启用 -DJA3_SORT_EXT（ClientHello 扩展排序后再算 JA3）"
+        type: boolean
+        required: false
+        default: false
   schedule:
     - cron: "0 3 * * 1" # 每周一 UTC 03:00 自动跟随最新版构建
   push:
@@ -39,6 +56,8 @@ permissions:
 env:
   BUILD_DIR: build
   DIST_DIR: dist
+  # 模块仓库（默认分支 master），跟随最新；实际 commit 写入 BUILD-INFO 便于回溯
+  JA3_REPO: https://github.com/fooinha/nginx-ssl-ja3.git
 
 jobs:
   build:
@@ -95,6 +114,9 @@ jobs:
           # ngx_brotli 最新版（含 brotli 子模块）
           git clone --depth 1 --recursive https://github.com/google/ngx_brotli.git
 
+          # nginx-ssl-ja3 最新版（源码 + patches/ + LICENSE，轻量浅克隆）
+          git clone --depth 1 --quiet "$JA3_REPO" nginx-ssl-ja3
+
           tar xf "nginx-${NGINX_VERSION}.tar.gz"
           tar xf "openssl-${OPENSSL_VERSION}.tar.gz"
 
@@ -148,6 +170,9 @@ jobs:
           check_dir "ngx_brotli/deps/brotli"
           check_file "ngx_brotli/deps/brotli/CMakeLists.txt"
           check_file "pcre2-${PCRE2_VERSION}/deps/sljit/sljit_src/sljitLir.c"
+          check_file "nginx-ssl-ja3/config"
+          check_dir "nginx-ssl-ja3/patches"
+          check_file "nginx-ssl-ja3/LICENSE"
 
       - name: 构建 brotli 静态库
         # ngx_brotli/filter/config 写死了 -L deps/brotli/out -lbrotlienc -lbrotlicommon，
@@ -170,7 +195,80 @@ jobs:
           # ls 在文件缺失时非零退出，配合 set -e 即完成校验。
           ls -l libbrotlienc.a libbrotlicommon.a
 
+      - name: 打 ssl-ja3 补丁（按 nginx 版本选）
+        run: |
+          set -euo pipefail
+
+          # 上游 README 适配表（patches/ 目录）：
+          #   1.29.x / 1.30.x / 1.31.x -> nginx.1.29.8.ssl.extensions.patch
+          #   1.27.2                   -> nginx.1.27.2.ssl.extensions.patch
+          #   1.23.1                   -> nginx.1.23.1.ssl.extensions.patch
+          # ⚠ patches/nginx.latest.patch 是指向 1.27.2 补丁的符号链接，并非“最新 nginx”，别用。
+          # 实测 2026-12-25：mainline 1.31.11 套 1.29.8 补丁干净可用（仅 1 个 hunk 偏移 -4 行）。
+          SERIES="${NGINX_VERSION%.*}"   # 1.31.11 -> 1.31
+          PATCH_DIR="../nginx-ssl-ja3/patches"
+          ALL_PATCHES=(nginx.1.29.8.ssl.extensions.patch \
+                       nginx.1.27.2.ssl.extensions.patch \
+                       nginx.1.23.1.ssl.extensions.patch)
+
+          KNOWN=""
+          case "$SERIES" in
+            1.29|1.30|1.31) KNOWN="nginx.1.29.8.ssl.extensions.patch" ;;
+            1.27)           KNOWN="nginx.1.27.2.ssl.extensions.patch" ;;
+          esac
+          if [ "$NGINX_VERSION" = "1.23.1" ]; then
+            KNOWN="nginx.1.23.1.ssl.extensions.patch"
+          fi
+
+          # 已知版本：先用适配表补丁；未知版本（如新 mainline 1.32+）：按“新补丁优先”逐个试套。
+          # 两条路线都先 --dry-run，命中才正式套用；套用非适配表补丁一律 ::warning 标明未官方适配。
+          CANDIDATES=()
+          if [ -n "$KNOWN" ]; then
+            CANDIDATES+=("$KNOWN")
+          fi
+          for p in "${ALL_PATCHES[@]}"; do
+            if [ "$p" != "$KNOWN" ]; then
+              CANDIDATES+=("$p")
+            fi
+          done
+
+          cd "$BUILD_DIR/nginx-${NGINX_VERSION}"
+          JA3_PATCH=""
+          for p in "${CANDIDATES[@]}"; do
+            if patch -p1 -N --dry-run --no-backup-if-mismatch -s < "$PATCH_DIR/$p"; then
+              if [ -n "$KNOWN" ] && [ "$p" != "$KNOWN" ]; then
+                echo "::warning::nginx $NGINX_VERSION 适配表补丁 $KNOWN 套不上，改用可套用的 $p（未官方适配组合）"
+              elif [ -z "$KNOWN" ]; then
+                echo "::warning::nginx $NGINX_VERSION 不在 ssl-ja3 README 适配表内，试套命中 $p（未官方适配组合）"
+              fi
+              patch -p1 -N --no-backup-if-mismatch < "$PATCH_DIR/$p"
+              JA3_PATCH="$p"
+              break
+            fi
+            echo "补丁 $p 不适配 nginx $NGINX_VERSION，尝试下一个"
+          done
+
+          if [ -z "$JA3_PATCH" ]; then
+            echo "::error::nginx $NGINX_VERSION 无可用 ssl-ja3 补丁（已试：${CANDIDATES[*]}）。"
+            echo "           上 https://github.com/fooinha/nginx-ssl-ja3/tree/master/patches 看是否出了新版补丁，"
+            echo "           或用 nginx_version 输入钉回已适配版本（如 1.31.11）。"
+            exit 1
+          fi
+
+          # 套后硬校验：补丁应已加入 ClientHello 回调入口，缺失即源码结构已变、不可继续编译
+          grep -q 'ngx_ssl_set_client_hello_callback' src/event/ngx_event_openssl.c \
+            || { echo "::error::补丁 $JA3_PATCH 已套用但 ngx_event_openssl.c 中未见 ngx_ssl_set_client_hello_callback，源码结构疑似变化"; exit 1; }
+
+          JA3_SHA=$(git -C "$BUILD_DIR/nginx-ssl-ja3" rev-parse --short HEAD)
+          echo "nginx $NGINX_VERSION <- $JA3_PATCH ; ssl-ja3 commit $JA3_SHA"
+          {
+            echo "JA3_PATCH=$JA3_PATCH"
+            echo "JA3_SHA=$JA3_SHA"
+          } >> "$GITHUB_ENV"
+
       - name: 编译（静态链接）
+        env:
+          JA3_SORT_EXT_INPUT: ${{ inputs.ja3_sort_ext || 'false' }}
         run: |
           set -euo pipefail
           cd "$BUILD_DIR/nginx-${NGINX_VERSION}"
@@ -181,6 +279,14 @@ jobs:
              && [ "$(printf '%s\n' 3.5.1 "${OPENSSL_VERSION}" | sort -V | head -n1)" = "3.5.1" ]; then
             V3="--with-http_v3_module"
           fi
+
+          # ssl-ja3：ClientHello 扩展排序（应对 Chrome 110+ / 新版 Firefox 扩展顺序随机化，
+          # 指纹非标准但稳定）。-D 走 cc-opt，与 nginx 核心同一套 CFLAGS 下发给模块源码。
+          JA3_SORT=""
+          if [ "$JA3_SORT_EXT_INPUT" = "true" ]; then
+            JA3_SORT=" -DJA3_SORT_EXT"
+          fi
+          CC_OPT="-O2 -g -pipe -Wall -fexceptions -fstack-protector-strong --param=ssp-buffer-size=4 -m64 -mtune=generic -fPIC${JA3_SORT}"
 
           ./configure \
             --prefix=/etc/nginx \
@@ -227,12 +333,15 @@ jobs:
             --with-zlib="../zlib-${ZLIB_VERSION}" \
             --with-openssl="../openssl-${OPENSSL_VERSION}" \
             --add-module="../ngx_brotli" \
-            --with-cc-opt='-O2 -g -pipe -Wall -fexceptions -fstack-protector-strong --param=ssp-buffer-size=4 -m64 -mtune=generic -fPIC' \
+            --add-module="../nginx-ssl-ja3" \
+            --with-cc-opt="$CC_OPT" \
             --with-ld-opt='-static -Wl,-z,relro -Wl,-z,now'
 
           make -j"$(nproc)"
 
       - name: 校验静态链接
+        env:
+          JA3_SORT_EXT_INPUT: ${{ inputs.ja3_sort_ext || 'false' }}
         run: |
           set -euo pipefail
           cd "$BUILD_DIR/nginx-${NGINX_VERSION}"
@@ -242,6 +351,76 @@ jobs:
           ldd objs/nginx || true
           ./objs/nginx -V 2>&1 | tee BUILD-INFO.txt
 
+          # 硬校验：ssl-ja3 与 brotli 都必须在 configure arguments 里
+          grep -q -- '--add-module=../nginx-ssl-ja3' BUILD-INFO.txt \
+            || { echo "::error::ssl-ja3 模块未编入（-V 无 --add-module=../nginx-ssl-ja3）"; exit 1; }
+          grep -q -- '--add-module=../ngx_brotli' BUILD-INFO.txt \
+            || { echo "::error::ngx_brotli 未编入"; exit 1; }
+
+          {
+            echo "ssl-ja3: commit=${JA3_SHA} patch=${JA3_PATCH} JA3_SORT_EXT=${JA3_SORT_EXT_INPUT}"
+          } >> BUILD-INFO.txt
+          tail -n 2 BUILD-INFO.txt
+
+      - name: 运行态冒烟（ssl-ja3 变量出值）
+        # 自签证书 + 最小配置起 nginx：HTTP 取 $http_ssl_ja3/_hash 并核对 hash = md5(ja3)；
+        # stream 变量用 openssl s_client 取值打印（仅展示）。任一硬校验不过即构建失败。
+        run: |
+          set -euo pipefail
+          NGX="$GITHUB_WORKSPACE/$BUILD_DIR/nginx-${NGINX_VERSION}/objs/nginx"
+          T=$(mktemp -d)
+          mkdir -p "$T/logs"
+          cd "$T"
+          trap '"$NGX" -s stop -p "$T" -c "$T/nginx.conf" >/dev/null 2>&1 || true' EXIT
+
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
+            -days 1 -subj /CN=localhost >/dev/null 2>&1
+
+          cat > nginx.conf <<'EOF'
+          worker_processes 1;
+          error_log logs/error.log info;
+          pid logs/nginx.pid;
+          events { worker_connections 64; }
+          http {
+            server {
+              listen 127.0.0.1:18443 ssl;
+              ssl_certificate cert.pem;
+              ssl_certificate_key key.pem;
+              return 200 "ja3=$http_ssl_ja3\nhash=$http_ssl_ja3_hash\n";
+            }
+          }
+          stream {
+            server {
+              listen 127.0.0.1:11245 ssl;
+              ssl_certificate cert.pem;
+              ssl_certificate_key key.pem;
+              return "$stream_ssl_ja3\n$stream_ssl_ja3_hash\n";
+            }
+          }
+          EOF
+
+          "$NGX" -t -p "$T" -c "$T/nginx.conf"
+          "$NGX" -p "$T" -c "$T/nginx.conf"
+          sleep 1
+
+          echo "=== HTTP \$http_ssl_ja3 (curl) ==="
+          OUT=$(curl -sk https://127.0.0.1:18443/)
+          echo "$OUT"
+          JA3=$(printf '%s\n' "$OUT" | sed -n 's/^ja3=//p')
+          HASH=$(printf '%s\n' "$OUT" | sed -n 's/^hash=//p')
+          if ! printf '%s' "$JA3" | grep -qE '^[0-9]+,[0-9-]+,[0-9-]*,[0-9-]*,[0-9-]*$'; then
+            echo "::error::\$http_ssl_ja3 为空或格式异常: '$JA3'（补丁/模块未生效）"
+            exit 1
+          fi
+          if [ "$HASH" != "$(printf '%s' "$JA3" | md5sum | cut -d' ' -f1)" ]; then
+            echo "::error::\$http_ssl_ja3_hash=$HASH 与 md5(\$http_ssl_ja3) 不一致"
+            exit 1
+          fi
+
+          echo "=== STREAM \$stream_ssl_ja3 (openssl s_client) ==="
+          (sleep 2; echo) | openssl s_client -connect 127.0.0.1:11245 -quiet 2>/dev/null | head -n 2 || true
+          echo "ssl-ja3 运行态冒烟通过"
+
       - name: 打包
         run: |
           set -euo pipefail
@@ -249,7 +428,7 @@ jobs:
           cp "nginx-${NGINX_VERSION}/objs/nginx" nginx
           cp "nginx-${NGINX_VERSION}/BUILD-INFO.txt" .
 
-          PKG="nginx-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}-brotli-static-x86_64"
+          PKG="nginx-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}-brotli-ssl-ja3-static-x86_64"
 
           # LICENSE 实际位于 brotli 子模块根目录 deps/brotli/LICENSE，
           # 原写法 ngx_brotli/brotli/LICENSE 少了 deps/ 层级。
@@ -261,6 +440,12 @@ jobs:
             FILES+=(BROTLI-LICENSE)
           else
             echo "::warning::未找到 ngx_brotli/deps/brotli/LICENSE，归档中跳过"
+          fi
+          if [ -f nginx-ssl-ja3/LICENSE ]; then
+            cp nginx-ssl-ja3/LICENSE SSL-JA3-LICENSE
+            FILES+=(SSL-JA3-LICENSE)
+          else
+            echo "::warning::未找到 nginx-ssl-ja3/LICENSE，归档中跳过"
           fi
 
           tar -czf "$GITHUB_WORKSPACE/${DIST_DIR}/${PKG}.tar.gz" "${FILES[@]}"
@@ -282,3 +467,4 @@ jobs:
             --title "${GITHUB_REF_NAME}" \
             --generate-notes \
             dist/*.tar.gz
+# 注：部分内容可能由AI生成
