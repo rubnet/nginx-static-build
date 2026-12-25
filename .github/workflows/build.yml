@@ -34,16 +34,16 @@ on:
       nginx_version:
         description: "nginx 版本；latest = 最新 mainline，也可填具体版本如 1.28.0"
         required: false
-        default: "latest"
+        default: "1.30.9"
       openssl_version:
         description: "OpenSSL 版本；latest = GitHub 最新稳定版，也可填如 3.5.4"
         required: false
-        default: "latest"
+        default: "3.5.10"
       ja3_sort_ext:
         description: "ssl-ja3 启用 -DJA3_SORT_EXT（ClientHello 扩展排序后再算 JA3）"
         type: boolean
         required: false
-        default: false
+        default: true
   schedule:
     - cron: "0 3 * * 1" # 每周一 UTC 03:00 自动跟随最新版构建
   push:
