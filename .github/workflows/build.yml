@@ -232,6 +232,10 @@ jobs:
             fi
           done
 
+          # 先于 cd 取模块 commit：下面 cd 进 nginx 目录后 $BUILD_DIR 是相对路径，
+          # 再按 "$BUILD_DIR/nginx-ssl-ja3" 解析会多出一层 nginx-x.x.x/（CI 首跑即栽在这里）
+          JA3_SHA=$(git -C "$GITHUB_WORKSPACE/$BUILD_DIR/nginx-ssl-ja3" rev-parse --short HEAD)
+
           cd "$BUILD_DIR/nginx-${NGINX_VERSION}"
           JA3_PATCH=""
           for p in "${CANDIDATES[@]}"; do
@@ -259,7 +263,6 @@ jobs:
           grep -q 'ngx_ssl_set_client_hello_callback' src/event/ngx_event_openssl.c \
             || { echo "::error::补丁 $JA3_PATCH 已套用但 ngx_event_openssl.c 中未见 ngx_ssl_set_client_hello_callback，源码结构疑似变化"; exit 1; }
 
-          JA3_SHA=$(git -C "$BUILD_DIR/nginx-ssl-ja3" rev-parse --short HEAD)
           echo "nginx $NGINX_VERSION <- $JA3_PATCH ; ssl-ja3 commit $JA3_SHA"
           {
             echo "JA3_PATCH=$JA3_PATCH"
